@@ -986,12 +986,44 @@ int LFUDAPolicy::do_delete(const DoutPrefixProvider* dpp, LFUDAObjEntry* e, int 
     }
   };
 
+  // Remove the object's ordered-set (objDir) entry and its bucket-listing (bucketDir)
+  // entry, but ONLY when the bucket itself has been deleted. In a live bucket these are
+  // owned by delete_obj()/do_writeback() (do_writeback keeps the bucketDir entry for an
+  // unversioned object that still exists and only removes it for the latest version of a
+  // versioned object), so touching them here would drop a still-live object/version.
+  // When the bucket is gone everything under this bucket_id is being destroyed, so the
+  // removals are unconditional and safe for both versioned and non-versioned objects.
+  //
+  // Keys match do_writeback exactly and are identical for both cases:
+  //   - objDir:    (bucket_id, plain object name), scored by creationTime -> use
+  //                remove_version_by_creation_time (NOT the version string).
+  //   - bucketDir: (bucket_id, plain object name).
+  // The version/instance is not part of either key. -ENOENT is tolerated: a concurrent
+  // delete_obj, do_writeback, or a sibling version's do_delete may have removed it first.
+  std::optional<bool> bucket_deleted;  // computed lazily; never runs load_bucket on defer paths
+  auto delete_object_dir_entries = [&](rgw::d4n::Transaction* txn) {
+    if (!bucket_deleted) {
+      bucket_deleted = check_if_bucket_deleted(dpp, e, y);
+    }
+    if (!*bucket_deleted) {
+      return;
+    }
+    if ((ret = objDir.remove_version_by_creation_time(dpp, y, e->bucket_id, e->obj_key.name,
+                                                      e->creationTime, std::ref(*txn))) < 0 && ret != -ENOENT) {
+      ldpp_dout(dpp, 0) << "Failed to remove objDir version for: " << e->obj_key.name << ", ret=" << ret << dendl;
+    }
+    if ((ret = bucketDir.remove_object(dpp, y, e->bucket_id, e->obj_key.name, std::ref(*txn))) < 0 && ret != -ENOENT) {
+      ldpp_dout(dpp, 0) << "Failed to remove bucketDir object for: " << e->obj_key.name << ", ret=" << ret << dendl;
+    }
+  };
+
   if (e->delete_marker) {
     // Delete markers have a HEAD block (in both the directory and the local cache) and no data
     // blocks. Remove the directory entries first, then the local cache and policy entries, so a
     // crash mid-cleanup never leaves an orphaned directory entry.
     auto txn = this->driver->get_txn_factory()->create_transaction(dpp);
     delete_head_blocks(txn.get());
+    delete_object_dir_entries(txn.get());
     if ((ret = txn->commit(dpp, y)) < 0) {
       ldpp_dout(dpp, 0) << "Failed to commit transaction for HEAD block cleanup, ret=" << ret << dendl;
       return ret;
@@ -1086,6 +1118,9 @@ int LFUDAPolicy::do_delete(const DoutPrefixProvider* dpp, LFUDAObjEntry* e, int 
     }
     // HEAD block directory entries are removed in the same transaction as the data blocks.
     delete_head_blocks(txn.get());
+    // objDir/bucketDir entries are removed in the same transaction too (only when the
+    // bucket is gone), so a crash mid-cleanup never leaves them orphaned.
+    delete_object_dir_entries(txn.get());
     if ((ret = txn->commit(dpp, y)) < 0) {
       ldpp_dout(dpp, 0) << "Failed to commit transaction for directory cleanup, ret=" << ret << dendl;
       return ret;
