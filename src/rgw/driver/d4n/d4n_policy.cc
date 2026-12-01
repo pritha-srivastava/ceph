@@ -221,6 +221,9 @@ int LFUDAPolicy::init(CephContext* cct, const DoutPrefixProvider* dpp, asio::io_
       rgw::d4n::CacheBlock block;
       if (instance == "null") {
         block.cacheObj.objName = rgw::sal::get_versioned_head_block_name("null", obj_key.name);
+      } else if (instance.empty()) {
+        // Non-versioned: this version's own HEAD (the plain-name HEAD may name a newer one).
+        block.cacheObj.objName = rgw::sal::get_versioned_head_block_name(version, obj_key.name);
       } else {
         block.cacheObj.objName = obj_key.get_oid();
       }
@@ -1130,7 +1133,8 @@ int LFUDAPolicy::do_delete(const DoutPrefixProvider* dpp, LFUDAObjEntry* e, int 
       return head_ret;
     }
 
-    if (e->obj_key.have_null_instance()) {
+    // Objects with no instance also have a "_:null_" HEAD.
+    if (!e->obj_key.have_instance() || e->obj_key.have_null_instance()) {
       rgw::d4n::CacheBlock null_head {
         .cacheObj = {
           .objName = rgw::sal::get_versioned_head_block_name("null", e->obj_key.name),
@@ -1579,6 +1583,11 @@ LFUDAPolicy::stage_writeback_directory(const DoutPrefixProvider *dpp, LFUDAObjEn
       if (const int ret = blockDir.set(dpp, y, &block, txn); 0 > ret) {
         return fail(ret, "mark latest block clean");
       }
+      // Now in the backend: listings get it from there.
+      if (const int ret = bucketDir.remove_object(dpp, y, entry.bucket_id, object.get_name(), txn);
+          0 > ret && -ENOENT != ret) {
+        return fail(ret, "remove bucket object entry");
+      }
     }
     CacheBlock null_block {
       .cacheObj = {
@@ -1799,11 +1808,22 @@ int LFUDAPolicy::do_writeback(const DoutPrefixProvider* dpp, LFUDAObjEntry* e, o
 
   rgw::sal::Attrs obj_attrs;
   uint64_t len = 0;
+  rgw_owner owner_id = e->user;
+  std::unique_ptr<rgw::sal::Bucket> c_bucket;
+  // Restored delete markers have no ACL owner: use the bucket owner.
+  if (const auto* uid = std::get_if<rgw_user>(&owner_id); uid && uid->empty()) {
+    ret = driver->get_next()->load_bucket(dpp, rgw_bucket("", e->bucket_name, e->bucket_id), &c_bucket, y);
+    if (ret < 0) {
+      ldpp_dout(dpp, 0) << __func__ << "(): no owner and load_bucket() returned ret=" << ret << dendl;
+      return ret;
+    }
+    owner_id = c_bucket->get_owner();
+  }
   // Account owners have no User object. Resolve their tenant and display name
   // from account metadata while preserving the owner ID for backend writes.
-  ACLOwner owner{e->user, {}};
+  ACLOwner owner{owner_id, {}};
   std::string tenant;
-  if (const auto* uid = std::get_if<rgw_user>(&e->user)) {
+  if (const auto* uid = std::get_if<rgw_user>(&owner_id)) {
     auto user = driver->get_next()->get_user(*uid);
     ret = user->load_user(dpp, y);
     if (ret < 0) {
@@ -1816,7 +1836,7 @@ int LFUDAPolicy::do_writeback(const DoutPrefixProvider* dpp, LFUDAObjEntry* e, o
     rgw::sal::Attrs attrs;
     RGWObjVersionTracker objv;
     ret = driver->get_next()->load_account_by_id(
-        dpp, y, std::get<rgw_account_id>(e->user), account, attrs, objv);
+        dpp, y, std::get<rgw_account_id>(owner_id), account, attrs, objv);
     if (ret < 0) {
       return ret;
     }
@@ -1824,12 +1844,13 @@ int LFUDAPolicy::do_writeback(const DoutPrefixProvider* dpp, LFUDAObjEntry* e, o
     owner.display_name = account.name;
   }
 
-  std::unique_ptr<rgw::sal::Bucket> c_bucket;
-  rgw_bucket c_rgw_bucket(tenant, e->bucket_name, e->bucket_id);
-  ret = driver->get_next()->load_bucket(dpp, c_rgw_bucket, &c_bucket, y);
-  if (ret < 0) {
-    ldpp_dout(dpp, 10) << __func__ << "(): load_bucket() returned ret=" << ret << dendl;
-    return ret;
+  if (!c_bucket) {
+    rgw_bucket c_rgw_bucket(tenant, e->bucket_name, e->bucket_id);
+    ret = driver->get_next()->load_bucket(dpp, c_rgw_bucket, &c_bucket, y);
+    if (ret < 0) {
+      ldpp_dout(dpp, 10) << __func__ << "(): load_bucket() returned ret=" << ret << dendl;
+      return ret;
+    }
   }
 
   std::unique_ptr<rgw::sal::Object> c_obj = c_bucket->get_object(e->obj_key);
