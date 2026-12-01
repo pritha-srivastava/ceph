@@ -22,6 +22,13 @@ Environment variables:
   D4N_MIN_CLEANING_INTERVAL minimum rgw_d4n_cache_cleaning_interval in seconds required so that
                             no version is written back during a test (default: 1800)
   D4N_CHECK_CACHE_HITS      if "1", also check RGW2's d4n_cache_hits perf counter on GETs
+  D4N_RGW1_PID              pid file of RGW1 (default: $D4N_BUILD_DIR/out/radosgw.<port>.pid)
+  D4N_RGW2_PID              pid file of RGW2 (default: $D4N_BUILD_DIR/out/radosgw.<port>.pid)
+  D4N_RESTART_TIMEOUT       seconds to wait for an RGW to stop, and to come back up (default: 120)
+  D4N_RESTORE_CLEANING_INTERVAL
+                            rgw_d4n_cache_cleaning_interval, in seconds, that the restore tests
+                            restart RGW1 with to have its restored dirty objects cleaned (default: 2)
+  D4N_CLEANING_TIMEOUT      seconds to wait for that cleaning to finish (default: 90)
 
 The S3 user is a manual prerequisite (run once from the build directory):
   ./bin/radosgw-admin -c ceph.conf user create --uid=test3 --display-name=test3 \\
@@ -30,7 +37,11 @@ The S3 user is a manual prerequisite (run once from the build directory):
 
 import json
 import os
+import signal
 import subprocess
+import time
+import urllib.error
+import urllib.request
 
 BUILD_DIR = os.environ.get('D4N_BUILD_DIR', os.getcwd())
 CEPH_CONF = os.environ.get('D4N_CEPH_CONF', os.path.join(BUILD_DIR, 'ceph.conf'))
@@ -54,15 +65,42 @@ BLOCK_SIZE = 4 * 1024 * 1024
 # (e.g. the replica written by a synchronous remote put).
 SETTLE_TIMEOUT = float(os.environ.get('D4N_SETTLE_TIMEOUT', '5'))
 
+RESTART_TIMEOUT = float(os.environ.get('D4N_RESTART_TIMEOUT', '120'))
+RESTORE_CLEANING_INTERVAL = int(os.environ.get('D4N_RESTORE_CLEANING_INTERVAL', '2'))
+CLEANING_TIMEOUT = float(os.environ.get('D4N_CLEANING_TIMEOUT', '90'))
+
+
+def _wait_for(predicate, timeout, what, interval=0.5):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'timed out after {timeout}s waiting for {what}')
+        time.sleep(interval)
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
 
 class RGWInstance:
-    """One running RGW: its S3 endpoint and its admin socket."""
+    """One running RGW: its S3 endpoint, its admin socket and its pid file."""
 
-    def __init__(self, label, port, asok):
+    def __init__(self, label, port, asok, pid_file):
         self.label = label
         self.port = port
         self.endpoint = f'http://127.0.0.1:{port}'
         self.asok = asok
+        self.pid_file = pid_file
+        # Command line, environment and working directory the RGW was first started with, recorded
+        # on the first restart(); and the arguments restart() last added to that command line.
+        self._launch = None
+        self.extra_args = []
 
     def _admin_socket(self, *args):
         # stderr is kept out of the JSON: a vstart build's bin/ceph prints a
@@ -93,15 +131,76 @@ class RGWInstance:
                 total += value if isinstance(value, int) else int(value.get('avgcount', 0))
         return total
 
+    def pid(self):
+        """Pid in the RGW's pid file, or None (no pid file, or the RGW is between restarts)."""
+        try:
+            with open(self.pid_file) as f:
+                return int(f.read().strip())
+        except (OSError, ValueError):
+            return None
+
+    def _ready(self):
+        """Whether the RGW answers on its admin socket and on its S3 port."""
+        try:
+            self._admin_socket('version')
+        except Exception:
+            return False
+        try:
+            urllib.request.urlopen(self.endpoint, timeout=2).close()
+        except urllib.error.HTTPError:
+            pass  # any HTTP answer (e.g. 403 for an anonymous request) means the frontend is up
+        except OSError:
+            return False
+        return True
+
+    def restart(self, extra_args=(), kill_signal=signal.SIGTERM, timeout=RESTART_TIMEOUT):
+        """Stops the RGW (kill_signal: SIGTERM for a clean stop, SIGKILL for a crash) and starts it
+        again with the command line, environment and working directory it was first started with,
+        plus extra_args (e.g. ['--rgw_d4n_cache_cleaning_interval=2']: command line options override
+        ceph.conf). A restart without extra_args brings the RGW back to its original configuration.
+        Returns once the new RGW answers on its admin socket and its S3 port; on its way up the RGW
+        restores its cache from disk (LFUDAPolicy::init())."""
+        old_pid = self.pid()
+        if old_pid is None or not _alive(old_pid):
+            raise RuntimeError(f'{self}: no running RGW in pid file {self.pid_file}')
+        if self._launch is None:
+            proc = f'/proc/{old_pid}'
+            with open(f'{proc}/cmdline', 'rb') as f:
+                cmdline = [a.decode() for a in f.read().split(b'\0') if a]
+            with open(f'{proc}/environ', 'rb') as f:
+                env = dict(e.decode(errors='replace').split('=', 1)
+                           for e in f.read().split(b'\0') if b'=' in e)
+            self._launch = (cmdline, env, os.readlink(f'{proc}/cwd'))
+        cmdline, env, cwd = self._launch
+
+        os.kill(old_pid, kill_signal)
+        try:
+            _wait_for(lambda: not _alive(old_pid), timeout, f'{self} (pid {old_pid}) to exit')
+        except RuntimeError:
+            if kill_signal == signal.SIGKILL:
+                raise
+            os.kill(old_pid, signal.SIGKILL)
+            _wait_for(lambda: not _alive(old_pid), timeout, f'{self} (pid {old_pid}) to exit')
+
+        # Started in its own session, so that it works whether radosgw daemonizes (vstart) or not.
+        subprocess.Popen(cmdline + list(extra_args), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        self.extra_args = list(extra_args)
+        _wait_for(lambda: self.pid() not in (None, old_pid) and _alive(self.pid()), timeout,
+                  f'{self} to write a new pid to {self.pid_file}')
+        _wait_for(self._ready, timeout, f'{self} to answer on {self.asok} and {self.endpoint}')
+
     def __repr__(self):
         return f'{self.label}({self.endpoint})'
 
 
-def _rgw(label, port_var, default_port, asok_var):
+def _rgw(label, port_var, default_port, asok_var, pid_var):
     port = int(os.environ.get(port_var, default_port))
     asok = os.environ.get(asok_var, os.path.join(BUILD_DIR, 'out', f'radosgw.{port}.asok'))
-    return RGWInstance(label, port, asok)
+    pid_file = os.environ.get(pid_var, os.path.join(BUILD_DIR, 'out', f'radosgw.{port}.pid'))
+    return RGWInstance(label, port, asok, pid_file)
 
 
-RGW1 = _rgw('RGW1', 'D4N_RGW1_PORT', '8000', 'D4N_RGW1_ASOK')
-RGW2 = _rgw('RGW2', 'D4N_RGW2_PORT', '8001', 'D4N_RGW2_ASOK')
+RGW1 = _rgw('RGW1', 'D4N_RGW1_PORT', '8000', 'D4N_RGW1_ASOK', 'D4N_RGW1_PID')
+RGW2 = _rgw('RGW2', 'D4N_RGW2_PORT', '8001', 'D4N_RGW2_ASOK', 'D4N_RGW2_PID')
