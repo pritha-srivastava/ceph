@@ -33,6 +33,12 @@ Environment variables:
 The S3 user is a manual prerequisite (run once from the build directory):
   ./bin/radosgw-admin -c ceph.conf user create --uid=test3 --display-name=test3 \\
       --access-key=test3 --secret-key=test3
+  ./bin/radosgw-admin -c ceph.conf caps add --uid=test3 --caps="buckets=*"
+
+The buckets cap is what lets the tests remove a non-empty bucket without radosgw-admin:
+remove_bucket_with_objects() sends DELETE /admin/bucket?purge-objects=true, and
+RGWOp_Bucket_Remove::check_caps() requires "buckets" write access. Running the removal
+inside the RGW is deliberate - that is where the D4N cache policy lives.
 """
 
 import json
@@ -50,6 +56,9 @@ RADOSGW_ADMIN_BIN = os.path.join(BUILD_DIR, 'bin', 'radosgw-admin')
 
 ACCESS_KEY = os.environ.get('D4N_ACCESS_KEY', 'test3')
 SECRET_KEY = os.environ.get('D4N_SECRET_KEY', 'test3')
+# Region used to sign admin REST API requests. RGW verifies the signature against the region
+# in the credential scope, so any consistent value works for a single-zone setup.
+ADMIN_REGION = os.environ.get('D4N_ADMIN_REGION', 'us-east-1')
 
 FDB_CLUSTER_FILE = os.environ.get('D4N_FDB_CLUSTER_FILE') or None
 FDB_API_VERSION = 730
