@@ -67,6 +67,14 @@ int LFUDAPolicy::age_sync(const DoutPrefixProvider* dpp, optional_yield y)
   return 0;
 }
 
+/* Minimum local weight describes the global average minimum local weight across all participating caches
+ * in the D4N cluster. This value is compared to the local weight of the victim block (to be evicted) to 
+ * decide if it should be remotely pushed to that cache. minLocalWeights is posted in three parts: sum, 
+ * size, and the address of the cache the title belongs to. This is so the average minimum local weight 
+ * can easily be calculated for use within the LFUDA logic without complicating its global maintenance 
+ * when updates are necessary. Similarly, avgLocalWeight is kept in the directory for each cache (with 
+ * the unique cache address acting as the key) for situations where closer caches with comparably low 
+ * average local weights are preferred as the target for remote evictions. */
 int LFUDAPolicy::local_weight_sync(const DoutPrefixProvider* dpp, optional_yield y)
 {
   float synced_weight_sum = weightSum;
@@ -711,8 +719,8 @@ int LFUDAPolicy::eviction(const DoutPrefixProvider* dpp, uint64_t size, optional
 	}
 
 	bufferlist bl = obj_attrs[RGW_CACHE_ATTR_INVALID];
+
 	if (!bl.length()) {
-	  // we use nullptr for transaction since we don't want to do all operations in one transaction
 	  if ((ret = blockDir.get(dpp, y, &block, std::nullopt)) < 0) {
 		ldpp_dout(dpp, 10) << "LFUDAPolicy::" << __func__ << "(): Unable to retrieve victim block's hostsList." << dendl;
 		return ret;
@@ -760,7 +768,7 @@ int LFUDAPolicy::eviction(const DoutPrefixProvider* dpp, uint64_t size, optional
 			  return ret;
 			}
 			ldpp_dout(dpp, 20) << __func__ << "(): " << __LINE__ << ": Sending to remote is done." << dendl;
-                        remote_copy_written = true;
+		    remote_copy_written = true;
 		  }
 		}
 	  }

@@ -531,9 +531,8 @@ class BlockDirectory: virtual public Directory {
     virtual int remove_host(const DoutPrefixProvider* dpp, optional_yield y, CacheBlock* block, const std::string& value, std::optional<Transaction> txn) = 0;
 	
   protected:
+    std::string build_index(const CacheBlock& block);
     static std::map<std::string, std::string> encode_fields(const CacheBlock& block);
-
-    std::string build_index(const CacheBlock* block);
 };
 
 } // namespace rgw::d4n
