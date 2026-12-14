@@ -152,6 +152,10 @@ public:
                       const std::string& bucket_id,
                       const std::string& object_name,
                       std::optional<Transaction> txn) override;
+    virtual int remove_objects(const DoutPrefixProvider* dpp, optional_yield y,
+                              const std::vector<std::pair<std::string,
+                                                          std::string>>& objects,
+                              std::optional<Transaction> txn) override;
 
     virtual int list_objects(const DoutPrefixProvider* dpp, optional_yield y,
                     const std::string& bucket_id,
@@ -201,7 +205,11 @@ public:
                        const std::string& obj_name,
                        const std::string& version,
                        std::optional<Transaction> txn) override;
-
+    virtual int remove_versions(const DoutPrefixProvider* dpp, optional_yield y,
+                               const std::vector<std::tuple<std::string,
+                                                            std::string,
+                                                            std::string>>& to_remove,
+                               std::optional<Transaction> txn) override;
     virtual int remove_version_by_creation_time(const DoutPrefixProvider* dpp, optional_yield y,
                                         const std::string& bucket_id,
                                         const std::string& obj_name,
@@ -269,6 +277,9 @@ public:
 
     int del(const DoutPrefixProvider* dpp, optional_yield y,
             CacheBlock* block,
+            std::optional<Transaction> txn) override;
+    int del(const DoutPrefixProvider* dpp, optional_yield y,
+            std::vector<CacheBlock>& blocks,
             std::optional<Transaction> txn) override;
 
     int update_field(const DoutPrefixProvider* dpp, optional_yield y,

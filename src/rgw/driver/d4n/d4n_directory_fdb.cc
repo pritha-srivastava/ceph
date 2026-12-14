@@ -795,6 +795,37 @@ TransactionResult FDBBackend::execute(const DoutPrefixProvider *dpp, optional_yi
   return TransactionResult(std::move(result), exhausted);
 }
 
+TransactionResult FDBBackend::execute_with_transaction(const DoutPrefixProvider *dpp, optional_yield y,
+    const boost::compat::function_ref<int(Transaction&)> fn, std::optional<Transaction> txn,
+    const bool auto_commit, const unsigned max_attempts)
+{
+  // Case 1: Pre-existing transaction provided; use it without committing
+  // (auto_commit flag is ignored when transaction is provided)
+  if (txn.has_value()) {
+    const auto *view = std::get_if<fdb_txn_ref>(&*txn);
+    if (!view || !view->get()) {
+      return TransactionResult(errno_result {std::unexpected(-EINVAL)}, false);
+    }
+
+    // Execute function with borrowed transaction (no commit)
+    Transaction txn_ref = *txn;
+    if (const auto ret = fn(txn_ref); 0 > ret) {
+      return TransactionResult(errno_result {std::unexpected(ret)}, false);
+    }
+    return TransactionResult(errno_result {std::expected<void, int>{}}, false);
+  }
+
+  // Case 2: No transaction provided and auto_commit = true; use managed transactor
+  if (auto_commit) {
+    return execute(dpp, y, fn, max_attempts);
+  }
+
+  // Case 3: No transaction and auto_commit = false
+  /* This case is not supported because the transaction would go out of scope
+     before the caller can commit it. */
+  return TransactionResult(errno_result {std::unexpected(-EINVAL)}, false);
+}
+
 int FDBDirectory::get_kv(const DoutPrefixProvider* dpp,
                          optional_yield y,
                          const std::string& key,
@@ -917,6 +948,19 @@ int FDBBucketDirectory::remove_object(const DoutPrefixProvider* dpp, optional_yi
   return fdb_invoke(FDBdb, dpp, txn, [&](auto& tr) {
     auto member_key = build_object_index(bucket_id, object_name);
     lfdb::erase(tr, member_key);
+  });
+}
+
+int FDBBucketDirectory::remove_objects(const DoutPrefixProvider* dpp, optional_yield y, const std::vector<std::pair<std::string, std::string>>& objects, std::optional<Transaction> txn)
+{
+  return fdb_invoke(FDBdb, dpp, txn, [&](auto& tr){
+    for (const auto& pair : objects) {
+      const auto& bucket_id = std::get<0>(pair);
+      const auto& object_name = std::get<1>(pair);
+      auto member_key = build_object_index(bucket_id, object_name);
+      lfdb::erase(tr, member_key);
+    }
+    return 0;
   });
 }
 
@@ -1158,6 +1202,34 @@ int FDBObjectDirectory::remove_version(const DoutPrefixProvider* dpp, optional_y
     lfdb::erase(tr, version_key);
     lfdb::erase(tr, score_key);
     return outcome;
+  });
+}
+
+int FDBObjectDirectory::remove_versions(const DoutPrefixProvider* dpp, optional_yield y, const std::vector<std::tuple<std::string, std::string, std::string>>& to_remove, std::optional<Transaction> txn)
+{
+  return fdb_invoke(FDBdb, dpp, txn, [&](auto& tr){
+    for (const auto& tuple : to_remove) {
+      const auto& bucket_id = std::get<0>(tuple);
+      const auto& obj_name = std::get<1>(tuple);
+      const auto& version = std::get<2>(tuple);
+      const auto [versions_subspace, score_subspace] = version_subspaces(bucket_id, obj_name);
+
+      auto score_key = build_version_score_index(score_subspace, version);
+      std::string existing_score;
+      bool found = lfdb::get(tr, score_key, existing_score);
+
+      if (!found) {
+       /* Already removed, or a clean version that was never registered. Skipping it rather
+          than returning keeps the rest of the batch from being silently dropped: the caller
+          ignores -ENOENT, so an early return looked like success while leaving entries behind. */
+        continue;
+      }
+
+      auto version_key = build_versions_index(versions_subspace, existing_score, version);
+      lfdb::erase(tr, version_key);
+      lfdb::erase(tr, score_key);
+    }
+    return 0;
   });
 }
 
@@ -1479,6 +1551,24 @@ int FDBBlockDirectory::del(const DoutPrefixProvider* dpp, optional_yield y, Cach
   });
 }
 
+int FDBBlockDirectory::del(const DoutPrefixProvider* dpp, optional_yield y, std::vector<CacheBlock>& blocks, std::optional<Transaction> txn)
+{
+  try {
+    return fdb_invoke(FDBdb, dpp, txn, [&](auto& tr) {
+      for (size_t i = 0; i < blocks.size(); ++i) {
+        auto& block = blocks[i];
+        std::string key = build_index(block);
+
+        ldpp_dout(dpp, 10) << "FDBBlockDirectory::" << __func__ << "(): index is: " << key << dendl;
+        lfdb::erase(tr, key);
+      }
+      return 0;
+    });
+  } catch (const std::exception& e) {
+    ldpp_dout(dpp, 0) << "FDBBlockDirectory::" << __func__ << "() ERROR: " << e.what() << dendl;
+    return -EINVAL;
+  }
+}
 
 int FDBBlockDirectory::update_field(const DoutPrefixProvider* dpp, optional_yield y, CacheBlock* block, const std::string& field, std::string& value, std::optional<Transaction> txn)
 {

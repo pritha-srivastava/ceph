@@ -1127,7 +1127,7 @@ int LFUDAPolicy::do_delete(const DoutPrefixProvider* dpp, LFUDAObjEntry* e, int 
   auto delete_head_blocks = [&](rgw::d4n::Transaction& txn) -> int {
     rgw::d4n::CacheBlock head_block {
       .cacheObj = {
-        .objName = e->obj_key.get_oid(),
+        .objName = e->obj_key.name,
         .bucketName = e->bucket_id,
       },
       .blockID = 0,
@@ -2235,7 +2235,7 @@ void LFUDAPolicy::cleaning(const DoutPrefixProvider* dpp, optional_yield y)
     // STEP 2: Entry is ready to process (next_retry_time arrived or watermark exceeded)
     if (!(*e)->key.empty()) { // Sanity check - should always be true
       ldpp_dout(dpp, 10) <<__LINE__ << " " << __func__ << "(): entry ready to process= " << (*e)->key
-                         << " age=" << age << "s" << dendl;
+                         << " age=" << age << "ms" << dendl;
 
       // Validate entry still exists and check its state
       auto p = o_entries_map.find((*e)->key);

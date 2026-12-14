@@ -475,6 +475,7 @@ class BucketDirectory: virtual public Directory {
     virtual int del(const DoutPrefixProvider* dpp, optional_yield y, const std::string& bucket_id, std::optional<Transaction> txn) = 0;
     virtual int add_object(const DoutPrefixProvider* dpp, optional_yield y, const std::string& bucket_id, const std::string& object_name, std::optional<CacheObject> params, std::optional<Transaction> txn) = 0;
     virtual int remove_object(const DoutPrefixProvider* dpp, optional_yield y, const std::string& bucket_id, const std::string& object_name, std::optional<Transaction> txn) = 0;
+    virtual int remove_objects(const DoutPrefixProvider* dpp, optional_yield y, const std::vector<std::pair<std::string, std::string>>& objects, std::optional<Transaction> txn) = 0;
 
     // end_marker is an exclusive object-name bound, applied before page lookahead.
     virtual int list_objects(const DoutPrefixProvider* dpp, optional_yield y, const std::string& bucket_id, const std::string& start_token, const std::string& prefix, const std::string& marker, std::string_view end_marker, uint64_t count, bool marker_inclusive, std::vector<CacheObject>& objs_info, std::string& continuation_token, std::optional<Transaction> txn) = 0;
@@ -494,6 +495,7 @@ class ObjectDirectory: virtual public Directory {
     //version ordering is a function of creation time, hence adding creation time to the interface
     virtual int add_version(const DoutPrefixProvider* dpp, optional_yield y, const std::string& bucket_id, const std::string& obj_name, const std::string& version, ceph::real_time& creation_time, std::optional<CacheObjectVersion> params, std::optional<Transaction> txn) = 0;
     virtual int remove_version(const DoutPrefixProvider* dpp, optional_yield y, const std::string& bucket_id, const std::string& obj_name, const std::string& version, std::optional<Transaction> txn) = 0;
+    virtual int remove_versions(const DoutPrefixProvider* dpp, optional_yield y, const std::vector<std::tuple<std::string, std::string, std::string>>& to_remove, std::optional<Transaction> txn) = 0;
     //this can be removed and remove_version can be used instead
     virtual int remove_version_by_creation_time(const DoutPrefixProvider* dpp, optional_yield y, const std::string& bucket_id, const std::string& obj_name, ceph::real_time creation_time, std::optional<Transaction> txn) = 0;
     virtual int list_versions(const DoutPrefixProvider* dpp, optional_yield y, const std::string& bucket_id, const std::string& obj_name, const std::string& marker_version, uint64_t count, std::vector<CacheObjectVersion>& obj_versions, std::string& continuation_token, std::optional<Transaction> txn) = 0;
@@ -526,6 +528,7 @@ class BlockDirectory: virtual public Directory {
 
     virtual int copy(const DoutPrefixProvider* dpp, optional_yield y, CacheBlock* block, const std::string& copyName, const std::string& copyBucketName, std::optional<Transaction> txn) = 0;
     virtual int del(const DoutPrefixProvider* dpp, optional_yield y, CacheBlock* block, std::optional<Transaction> txn) = 0;
+    virtual int del(const DoutPrefixProvider* dpp, optional_yield y, std::vector<CacheBlock>& blocks, std::optional<Transaction> txn) = 0;
     virtual int update_field(const DoutPrefixProvider* dpp, optional_yield y, CacheBlock* block, const std::string& field, std::string& value, std::optional<Transaction> txn) = 0;
 	
     virtual int remove_host(const DoutPrefixProvider* dpp, optional_yield y, CacheBlock* block, const std::string& value, std::optional<Transaction> txn) = 0;

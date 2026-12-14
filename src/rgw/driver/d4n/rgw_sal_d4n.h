@@ -20,7 +20,6 @@
 #include "rgw_sal.h"
 #include "rgw_role.h"
 #include "common/dout.h" 
-#include "common/split.h"
 #include "rgw_aio_throttle.h"
 #include "rgw_ssd_driver.h"
 #include "rgw_redis_driver.h"
@@ -452,7 +451,6 @@ class D4NFilterBucket : public FilterBucket {
     D4NFilterDriver* filter;
     bool cache_request{false};
     bool return_blocks{false}; // indicates whether dir_blocks should be populated
-    std::unordered_map<std::string, rgw::d4n::CacheBlock> dir_blocks; // for use in bucket removal
 
     struct FetchContext {
       std::vector<rgw::d4n::CacheObject> objects;
@@ -486,6 +484,8 @@ class D4NFilterBucket : public FilterBucket {
     void merge_results(const DoutPrefixProvider* dpp, const ListParams& params,
                         ListResults& cache_results, ListResults& store_results,
                         int max, ListResults& results);
+    int process_remove_objects(const DoutPrefixProvider* dpp, bool delete_children,
+                               optional_yield y);
 
   public:
     D4NFilterBucket(std::unique_ptr<Bucket> _next, D4NFilterDriver* _filter) :
@@ -571,6 +571,16 @@ class D4NFilterObject : public FilterObject {
 
     // Install readable metadata while preserving the requested instance.
     int load_cached_head(const DoutPrefixProvider *dpp, rgw::d4n::CacheBlock&& head);
+
+    // Drop the GET lease taken by load_cached_head(), if one is still held. Idempotent, so every
+    // path that can acquire the lease may call it, and the destructor can call it unconditionally.
+    //
+    // load_cached_head() acquires on behalf of whichever operation loaded the HEAD - a read, but
+    // also load_obj_state() and get_obj_attrs(), which no read op outlives. Releasing here, rather
+    // than only in ~D4NFilterReadOp(), keeps a DELETE or a HEAD request from leaving the lease to
+    // expire on its own: LFUDAPolicy::do_delete() defers cleaning while any GET lease is active,
+    // so a leaked one pins the object's cache and directory entries for a full lease TTL.
+    void release_read_lease();
 
     void resolve_cached_instance();
 
@@ -699,7 +709,7 @@ class D4NFilterObject : public FilterObject {
 											       driver(_driver) {}
     D4NFilterObject(D4NFilterObject& _o, D4NFilterDriver* _driver) : FilterObject(_o),
 								    driver(_driver) {}
-    virtual ~D4NFilterObject() = default;
+    ~D4NFilterObject() override;
 
     virtual int copy_object(const ACLOwner& owner,
                               const rgw_user& remote_user,
