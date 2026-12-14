@@ -569,6 +569,10 @@ class D4NFilterObject : public FilterObject {
     lookup_cached_head(const DoutPrefixProvider *dpp, optional_yield y,
                        std::optional<rgw::d4n::Transaction> txn = std::nullopt);
 
+    // FDB: look up the HEAD and acquire the GET lease for dirty local data in one transaction.
+    [[nodiscard]] std::expected<std::optional<rgw::d4n::CacheBlock>, int>
+    lookup_cached_head_with_lease(const DoutPrefixProvider *dpp, optional_yield y);
+
     // Install readable metadata while preserving the requested instance.
     int load_cached_head(const DoutPrefixProvider *dpp, rgw::d4n::CacheBlock&& head);
 

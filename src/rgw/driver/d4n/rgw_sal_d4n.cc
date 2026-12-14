@@ -1465,7 +1465,7 @@ int D4NFilterObject::load_obj_state(const DoutPrefixProvider *dpp, optional_yiel
     return 0;
   }
 
-  auto result = lookup_cached_head(dpp, y);
+  auto result = lookup_cached_head_with_lease(dpp, y);
   if (!result) {
     return result.error();
   }
@@ -2567,6 +2567,51 @@ D4NFilterObject::lookup_cached_head(const DoutPrefixProvider *dpp, optional_yiel
   return result;
 }
 
+std::expected<std::optional<rgw::d4n::CacheBlock>, int>
+D4NFilterObject::lookup_cached_head_with_lease(const DoutPrefixProvider *dpp, optional_yield y)
+{
+  auto *lease = driver->get_lease();
+  if (!lease || !driver->uses_fdb() || is_remote_cache_request() || read_lease) {
+    return lookup_cached_head(dpp, y);
+  }
+
+  std::expected<std::optional<rgw::d4n::CacheBlock>, int> found;
+  std::optional<held_lease> pending;
+  auto result = driver->retry_transaction(dpp, y, [&](rgw::d4n::Transaction& txn) -> int {
+    pending.reset();
+    found = lookup_cached_head(dpp, y, txn);
+    if (!found) {
+      return found.error();
+    }
+    // Same conditions as load_cached_head(): no lease for a miss, a tombstone, a delete marker or clean data.
+    const auto& head = *found;
+    if (!head || head->invalid || head->deleteMarker || !head->cacheObj.dirty) {
+      return 0;
+    }
+    const auto uuid = gen_rand_alphanumeric_plain(dpp->get_cct(), 16);
+    held_lease candidate {
+      get_lease_resource_key(get_bucket()->get_bucket_id(), get_name(), head->version, "GET", uuid),
+      dpp->get_cct()->_conf->rgw_d4n_local_rgw_address,
+      uuid
+    };
+    if (const int ret = lease->acquire(dpp, candidate.resource, candidate.holder, candidate.token,
+                                       D4N_LEASE_TTL_NANOSECONDS, txn); 0 > ret) {
+      rgw::d4n::detail::log_message(dpp, std::source_location::current(),
+        "failed to acquire GET lease: ret={} resource={}", ret, candidate.resource);
+      return ret;
+    }
+    pending.emplace(std::move(candidate));
+    return 0;
+  });
+  if (const int ret = rgw::d4n::handle_transaction_result(dpp, result); ret < 0) {
+    return std::unexpected(ret);
+  }
+  if (pending) {
+    read_lease.emplace(std::move(*pending));
+  }
+  return found;
+}
+
 int D4NFilterObject::check_head_exists_in_cache_get_oid(const DoutPrefixProvider* dpp, std::string& head_oid_in_cache, rgw::d4n::CacheBlock& blk, optional_yield y, std::optional<rgw::d4n::Transaction> txn)
 {
   // Preserve the mutation callers' existing contract using the same owning lookup.
@@ -2605,7 +2650,7 @@ int D4NFilterObject::get_obj_attrs(optional_yield y, const DoutPrefixProvider* d
   }
 
   if (!attrs_read_from_cache) {
-    auto result = lookup_cached_head(dpp, y);
+    auto result = lookup_cached_head_with_lease(dpp, y);
     if (!result) {
       return result.error();
     }
@@ -2993,7 +3038,7 @@ int D4NFilterObject::D4NFilterReadOp::prepare(optional_yield y, const DoutPrefix
   }
   ldpp_dout(dpp, 10) << "D4NFilterObject::D4NFilterReadOp::" << __func__ << "(): object " << source->get_instance() << dendl;
   if (!source->attrs_read_from_cache) {
-    auto result = source->lookup_cached_head(dpp, y);
+    auto result = source->lookup_cached_head_with_lease(dpp, y);
     if (!result) {
       return result.error();
     }
