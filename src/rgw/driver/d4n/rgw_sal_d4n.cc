@@ -1566,8 +1566,8 @@ int D4NFilterObject::load_cached_head(const DoutPrefixProvider *dpp, rgw::d4n::C
   // The HEAD is dirty: its version may not be in the backend yet (see D4NFilterReadOp::iterate()).
   head_dirty = head.cacheObj.dirty;
 
-  // Acquire a GET lease for dirty cached data when none is held locally:
-  if (head.cacheObj.dirty && !is_remote_cache_request() && !read_lease) {
+  // Acquire a GET lease for dirty cached data unless a lease is held or its local blocks are pinned:
+  if (head.cacheObj.dirty && !is_remote_cache_request() && !read_lease && pinned_blocks.empty()) {
     if (auto *lease = driver->get_lease()) {
       const auto uuid = gen_rand_alphanumeric_plain(dpp->get_cct(), 16);
       held_lease pending {
@@ -2571,8 +2571,23 @@ std::expected<std::optional<rgw::d4n::CacheBlock>, int>
 D4NFilterObject::lookup_cached_head_with_lease(const DoutPrefixProvider *dpp, optional_yield y)
 {
   auto *lease = driver->get_lease();
-  if (!lease || !driver->uses_fdb() || is_remote_cache_request() || read_lease) {
+  if (!lease || !driver->uses_fdb() || is_remote_cache_request() || read_lease || !pinned_blocks.empty()) {
     return lookup_cached_head(dpp, y);
+  }
+
+  // A dirty version whose blocks are all local is protected by their refcount (see do_delete()), not a lease.
+  auto first = lookup_cached_head(dpp, y);
+  if (!first || !*first || (*first)->invalid || (*first)->deleteMarker || !(*first)->cacheObj.dirty) {
+    return first;
+  }
+  if (pin_local_blocks(dpp, y, **first)) {
+    // Re-read after pinning: a HEAD still valid now is tombstoned, if at all, only after the pins are visible.
+    auto check = lookup_cached_head(dpp, y);
+    if (check && *check && !(*check)->invalid && !(*check)->deleteMarker &&
+        (*check)->version == (*first)->version) {
+      return check;
+    }
+    unpin_local_blocks(dpp, y);
   }
 
   std::expected<std::optional<rgw::d4n::CacheBlock>, int> found;
@@ -2610,6 +2625,62 @@ D4NFilterObject::lookup_cached_head_with_lease(const DoutPrefixProvider *dpp, op
     read_lease.emplace(std::move(*pending));
   }
   return found;
+}
+
+bool D4NFilterObject::pin_local_blocks(const DoutPrefixProvider *dpp, optional_yield y,
+                                       const rgw::d4n::CacheBlock& head)
+{
+  const auto size_it = head.cacheObj.attrs.find(RGW_CACHE_ATTR_OBJECT_SIZE);
+  if (size_it == head.cacheObj.attrs.end()) {
+    return false;
+  }
+  const auto size = ceph::parse<uint64_t>(size_it->second.to_str());
+  if (!size) {
+    return false;
+  }
+  // Same block layout as iterate() and do_delete().
+  const uint64_t chunk_size = dpp->get_cct()->_conf->rgw_max_chunk_size;
+  const auto prefix = get_cache_block_prefix(this, head.version);
+  auto* policy = driver->get_policy_driver()->get_cache_policy();
+  for (uint64_t ofs = 0; ofs < *size; ) {
+    const uint64_t len = std::min<uint64_t>(chunk_size, *size - ofs);
+    auto key = get_key_in_cache(prefix, std::to_string(ofs), std::to_string(len));
+    if (!policy->update_refcount_if_key_exists(dpp, key, rgw::d4n::RefCount::INCR, y)) {
+      unpin_local_blocks(dpp, y);
+      return false;
+    }
+    pinned_blocks.push_back(std::move(key));
+    ofs += len;
+  }
+  ldpp_dout(dpp, 20) << "D4NFilterObject::" << __func__ << "(): pinned " << pinned_blocks.size()
+                     << " local blocks of version " << head.version << dendl;
+  return true;
+}
+
+void D4NFilterObject::unpin_local_blocks(const DoutPrefixProvider *dpp, optional_yield y)
+{
+  auto* policy = driver->get_policy_driver()->get_cache_policy();
+  for (const auto& key : pinned_blocks) {
+    std::ignore = policy->update_refcount_if_key_exists(dpp, key, rgw::d4n::RefCount::DECR, y);
+  }
+  pinned_blocks.clear();
+}
+
+D4NFilterObject::~D4NFilterObject()
+{
+  // Release the GET lease or pins when the request's object goes, after all its read ops.
+  const DoutPrefix prefix(driver->ctx(), ceph_subsys_rgw, "D4N GET: ");
+
+  // A GET lease is held locally; release its token (a failed release is left to the TTL):
+  if (auto* lease = driver->get_lease(); lease && read_lease) {
+    std::ignore = lease->release(&prefix, read_lease->resource, read_lease->holder, read_lease->token);
+    read_lease.reset();
+  }
+
+  // Local blocks pinned instead of a lease:
+  if (!pinned_blocks.empty()) {
+    unpin_local_blocks(&prefix, null_yield);
+  }
 }
 
 int D4NFilterObject::check_head_exists_in_cache_get_oid(const DoutPrefixProvider* dpp, std::string& head_oid_in_cache, rgw::d4n::CacheBlock& blk, optional_yield y, std::optional<rgw::d4n::Transaction> txn)
@@ -3018,15 +3089,7 @@ std::unique_ptr<Object::DeleteOp> D4NFilterObject::get_delete_op()
 
 D4NFilterObject::D4NFilterReadOp::~D4NFilterReadOp()
 {
-  // Release when GET completes; failed release retains the existing TTL-based cleanup.
-  auto* lease = source->driver->get_lease();
-
-  // A GET lease is held locally; release its token:
-  if (const auto& held = source->read_lease; lease && held) {
-    const DoutPrefix prefix(source->driver->ctx(), ceph_subsys_rgw, "D4N GET: ");
-    std::ignore = lease->release(&prefix, held->resource, held->holder, held->token);
-    source->read_lease.reset();
-  }
+  // The GET lease and pins belong to the object: a GET's ACL read op is destroyed before its data is read.
 }
 
 int D4NFilterObject::D4NFilterReadOp::prepare(optional_yield y, const DoutPrefixProvider* dpp)

@@ -558,6 +558,7 @@ class D4NFilterObject : public FilterObject {
     std::optional<ceph::real_time> delete_marker_mtime; //mtime of that delete marker, as set by the local rgw
     std::optional<ceph::real_time> remote_mtime; //mtime of the object in a remote PUT, as set by the local rgw
     std::optional<held_lease> read_lease; // Present after successful GET lease acquisition.
+    std::vector<std::string> pinned_blocks; // Local blocks of a dirty version pinned by a GET instead of a lease.
     uint64_t blk_offset = 0; //sent by remote rgw
     uint64_t blk_len = 0;    //sent by remote rgw; 0 for a head put
     uint64_t obj_size = 0; //sent by remote rgw
@@ -572,6 +573,10 @@ class D4NFilterObject : public FilterObject {
     // FDB: look up the HEAD and acquire the GET lease for dirty local data in one transaction.
     [[nodiscard]] std::expected<std::optional<rgw::d4n::CacheBlock>, int>
     lookup_cached_head_with_lease(const DoutPrefixProvider *dpp, optional_yield y);
+
+    // Pin every block of the dirty version in the local cache; on failure, pin none.
+    bool pin_local_blocks(const DoutPrefixProvider *dpp, optional_yield y, const rgw::d4n::CacheBlock& head);
+    void unpin_local_blocks(const DoutPrefixProvider *dpp, optional_yield y);
 
     // Install readable metadata while preserving the requested instance.
     int load_cached_head(const DoutPrefixProvider *dpp, rgw::d4n::CacheBlock&& head);
@@ -703,7 +708,7 @@ class D4NFilterObject : public FilterObject {
 											       driver(_driver) {}
     D4NFilterObject(D4NFilterObject& _o, D4NFilterDriver* _driver) : FilterObject(_o),
 								    driver(_driver) {}
-    virtual ~D4NFilterObject() = default;
+    virtual ~D4NFilterObject();
 
     virtual int copy_object(const ACLOwner& owner,
                               const rgw_user& remote_user,
