@@ -67,6 +67,14 @@ int LFUDAPolicy::age_sync(const DoutPrefixProvider* dpp, optional_yield y)
   return 0;
 }
 
+/* Minimum local weight describes the global average minimum local weight across all participating caches
+ * in the D4N cluster. This value is compared to the local weight of the victim block (to be evicted) to 
+ * decide if it should be remotely pushed to that cache. minLocalWeights is posted in three parts: sum, 
+ * size, and the address of the cache the title belongs to. This is so the average minimum local weight 
+ * can easily be calculated for use within the LFUDA logic without complicating its global maintenance 
+ * when updates are necessary. Similarly, avgLocalWeight is kept in the directory for each cache (with 
+ * the unique cache address acting as the key) for situations where closer caches with comparably low 
+ * average local weights are preferred as the target for remote evictions. */
 int LFUDAPolicy::local_weight_sync(const DoutPrefixProvider* dpp, optional_yield y)
 {
   float synced_weight_sum = weightSum;
@@ -711,8 +719,8 @@ int LFUDAPolicy::eviction(const DoutPrefixProvider* dpp, uint64_t size, optional
 	}
 
 	bufferlist bl = obj_attrs[RGW_CACHE_ATTR_INVALID];
+
 	if (!bl.length()) {
-	  // we use nullptr for transaction since we don't want to do all operations in one transaction
 	  if ((ret = blockDir.get(dpp, y, &block, std::nullopt)) < 0) {
 		ldpp_dout(dpp, 10) << "LFUDAPolicy::" << __func__ << "(): Unable to retrieve victim block's hostsList." << dendl;
 		return ret;
@@ -760,7 +768,7 @@ int LFUDAPolicy::eviction(const DoutPrefixProvider* dpp, uint64_t size, optional
 			  return ret;
 			}
 			ldpp_dout(dpp, 20) << __func__ << "(): " << __LINE__ << ": Sending to remote is done." << dendl;
-                        remote_copy_written = true;
+		    remote_copy_written = true;
 		  }
 		}
 	  }
@@ -1119,7 +1127,7 @@ int LFUDAPolicy::do_delete(const DoutPrefixProvider* dpp, LFUDAObjEntry* e, int 
   auto delete_head_blocks = [&](rgw::d4n::Transaction& txn) -> int {
     rgw::d4n::CacheBlock head_block {
       .cacheObj = {
-        .objName = e->obj_key.get_oid(),
+        .objName = e->obj_key.name,
         .bucketName = e->bucket_id,
       },
       .blockID = 0,
@@ -2227,7 +2235,7 @@ void LFUDAPolicy::cleaning(const DoutPrefixProvider* dpp, optional_yield y)
     // STEP 2: Entry is ready to process (next_retry_time arrived or watermark exceeded)
     if (!(*e)->key.empty()) { // Sanity check - should always be true
       ldpp_dout(dpp, 10) <<__LINE__ << " " << __func__ << "(): entry ready to process= " << (*e)->key
-                         << " age=" << age << "s" << dendl;
+                         << " age=" << age << "ms" << dendl;
 
       // Validate entry still exists and check its state
       auto p = o_entries_map.find((*e)->key);

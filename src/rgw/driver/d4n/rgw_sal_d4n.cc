@@ -963,188 +963,274 @@ int D4NFilterBucket::list(const DoutPrefixProvider* dpp, ListParams& params, int
   return 0;
 }
 
-
 constexpr int OBJECT_LIST_VAL = 1000;
 constexpr int PIPELINE_MAX = 10000;
-int D4NFilterBucket::remove(const DoutPrefixProvider* dpp,
-			    bool delete_children,
-			    optional_yield y)
+int D4NFilterBucket::process_remove_objects(const DoutPrefixProvider* dpp, 
+                                            bool delete_children,
+                                            optional_yield y)
 {
   ListParams params;
   params.list_versions = true;
   ListResults results;
   int ret;
 
-  return_blocks = true; 
   auto blockDir = this->filter->get_block_dir();
   auto objDir = this->filter->get_obj_dir();
+  auto bucketDir = this->filter->get_bucket_dir();
   std::vector<rgw::d4n::CacheBlock> blocks; 
-  std::vector<rgw::d4n::CacheObj> objects; 
+  std::string pending = ""; // Last object from previous page (its versions may continue)
 
   do {
+    std::vector<std::pair<std::string, std::string>> exhausted;
     results.objs.clear();
 
+    // A. Listing, outside any transaction
     ret = list(dpp, params, OBJECT_LIST_VAL, results, y);
     if (ret < 0) {
       return ret;
     }
+
+    ldpp_dout(dpp, 10) << "D4NFilterBucket::" << __func__
+                       << "(): Listed " << results.objs.size() << " objects"
+                       << " (cache_request=" << cache_request << ")" << dendl;
 
     if (!results.objs.empty() && !delete_children) {
       ldpp_dout(dpp, 10) << "ERROR: could not remove non-empty bucket " << this->get_name() << dendl;
       return -ENOTEMPTY;
     }
 
-    
-
-    for (const auto& obj : results.objs) { 
-      if (((PIPELINE_MAX - blocks.size()) <= OBJECT_LIST_VAL) || (blocks.size() > (PIPELINE_MAX - 1000))) {
-	for (auto& block : blocks) {
-          if ((ret = blockDir->del(dpp, y, &block, std::nullopt)) < 0) {
-            ldpp_dout(dpp, 10)
-              << "D4NFilterBucket::" << __func__
-              << "(): Failed to delete cached object in block directory, ret="
-              << ret << dendl;
-            return ret;
-          }
-        }
-        blocks.clear();
-      }
-
-      // Handle head objects
+    /* In the listed_heads structure, the first string parameter represents head blocks created by 
+     * the deduplicated objects obtained from the list call and the second string parameter is only
+     * populated with the raw object name if that head block must be used to retrieve an additional 
+     * versioned head block with an oid containing the D4N version, which is separate from the S3 
+     * object version. Non-versioned objects and objects written while versioning was suspended 
+     * contain these unique D4N versions to differentiate them. */
+    std::unordered_map<std::string, std::string> listed_heads;
+    std::vector<std::string> names;
+    const std::string bucket_id = this->get_bucket_id();
+    for (const auto& obj : results.objs) {
       std::unique_ptr<rgw::sal::Object> c_obj = this->get_object(obj.key);
-      ldpp_dout(dpp, 20) << "D4NFilterBucket::" << __func__ << "(): handling object=" << obj.key << dendl;
-
-      rgw::d4n::CacheObj object = rgw::d4n::CacheObj{
-        .objName = c_obj->get_name(),
-        .bucketName = this->get_bucket_id(),
-      };
-
-      rgw::d4n::CacheBlock block = rgw::d4n::CacheBlock{
-        .cacheObj = object,
-        .blockID = 0,
-        .size = 0,
-      };
-      block.cacheObj.objName = get_latest_head_block_name(c_obj->get_name());
-      
-      blocks.push_back(block);
-      objects.push_back(object);
-
+      ldpp_dout(dpp, 10) << "D4NFilterBucket::" << __func__
+                         << "(): Processing object=" << obj.key
+                         << " (cache_request=" << cache_request << ")" << dendl;
+      /* For each entry (from cache or backend), list() also returns its HEADs found in the block directory:
+         - version HEAD (_:<instance>_<name>, or the unique null version)
+         - for the object: plain HEAD, _:null_ HEAD */
       std::string oid_version;
+      std::string name = c_obj->get_name();
       if (c_obj->have_instance()) {
         oid_version = c_obj->get_instance();
-      } else {
+        if (oid_version == "null") { // version suspended
+          listed_heads.insert(std::make_pair(get_versioned_head_block_name(oid_version, name), name));
+        } else {
+          listed_heads.insert(std::make_pair(get_versioned_head_block_name(oid_version, name), ""));
+        }
+      } else { // non-versioned
         oid_version = "null";
+        listed_heads.insert(std::make_pair(get_versioned_head_block_name(oid_version, name), name));
       }
-      off_t lst = obj.meta.size;
-      ldpp_dout(dpp, 20) << "D4NFilterBucket::" << __func__ << "(): Obj size=" << lst << dendl;
-      block.cacheObj.objName = get_versioned_head_block_name(oid_version, c_obj->get_name());
-      auto it = dir_blocks.find(block.cacheObj.objName);
-      if (it != dir_blocks.end() && it->second.cacheObj.dirty) {
-	    if (!this->filter->get_policy_driver()->get_cache_policy()->invalidate_dirty_object(dpp, get_cache_block_prefix(c_obj.get(), it->second.version))) {
-	      ldpp_dout(dpp, 10) << "D4NFilterBucket::" << __func__ << "(): Failed to invalidate obj=" << c_obj->get_name() << " in cache" << dendl;
-	      return -EINVAL;
-	    }
-      /* For clean objects in the cache, inline deletes are avoided in favor of lazy deletes that occur through
-       * later eviction calls. */
-      } else {
-        ldpp_dout(dpp, 20) << "D4NFilterBucket::" << __func__ << "(): Listing retrieved from backend for object " << c_obj->get_name() << dendl;
+      listed_heads.insert(std::make_pair(get_latest_head_block_name(c_obj->get_name()), ""));
+      names.push_back(c_obj->get_name());
+    }
+      
+    // An object is exhausted when a later name follows it, or the listing is over.
+    if (names.size() > 1) {
+      for (size_t i = 0; i < names.size() - 1; ++i) {
+        if (names[i] != names[i + 1]) {
+          exhausted.emplace_back(bucket_id, names[i]); // every name followed by another on this page
+        }
       }
+    }
+    if (!results.is_truncated && !names.empty()) {
+      exhausted.emplace_back(bucket_id, names.back()); // last page: its last object ends here too
+    }
+    if (!pending.empty() && (names.empty() ? !results.is_truncated : names.back() != pending)) {
+      exhausted.emplace_back(bucket_id, pending); // pending ended on the previous page
+    }
 
-      // Handle versioned head objects
-      ldpp_dout(dpp, 20) << "D4NFilterBucket::" << __func__ << "(): versioned oid: " << block.cacheObj.objName << dendl;
-      blocks.push_back(block);
+    // B. One transaction for the page
+    std::vector<rgw::d4n::CacheBlock> to_set, to_del;
+    ret = filter->execute_transaction(dpp, y,
+      [this, dpp, blockDir, objDir, bucketDir, &to_set, &to_del, &exhausted, 
+       &listed_heads, &results, &bucket_id, y](rgw::d4n::Transaction& txn) -> int {
 
-      // Handle data blocks
-      ldpp_dout(dpp, 20) << "D4NFilterBucket::" << __func__ << "(): Object size=" << lst << dendl;
-      off_t fst = 0;
-      do {
-        /* The addition of data blocks to the blocks structure may push its size over PIPELINE_MAX, so
-	     * pipelined calls must also made during this loop. */
-	if (((PIPELINE_MAX - blocks.size()) <= OBJECT_LIST_VAL) || (blocks.size() > (PIPELINE_MAX - 1000))) { 
-	  for (auto& block : blocks) {
-            if ((ret = blockDir->del(dpp, y, &block, std::nullopt)) < 0) {
-              ldpp_dout(dpp, 10)
-                << "D4NFilterBucket::" << __func__
-                << "(): Failed to delete cached object in block directory, ret="
-                << ret << dendl;
-              return ret;
+        // Reset states
+        to_set.clear();  
+        to_del.clear();
+
+        // B1. Read again: fresh values plus conflict ranges
+        std::vector<rgw::d4n::CacheBlock> found;
+        std::vector<std::string> to_get;
+        for (const auto& pair : listed_heads) {
+          rgw::d4n::CacheObj object = rgw::d4n::CacheObj{
+            .objName = pair.first,
+            .bucketName = bucket_id,
+          };
+
+          rgw::d4n::CacheBlock block = rgw::d4n::CacheBlock{
+            .cacheObj = object,
+            .blockID = 0,
+            .size = 0,
+          };
+          if (pair.second.size()) { // to_get contains a subset of found's blocks
+            to_get.push_back(pair.first);
+          }
+          found.push_back(block);
+        }
+
+        int ret = blockDir->get(dpp, y, found, txn); // skip missing (ENOENT)
+        if (ret < 0) {
+          ldpp_dout(dpp, 0) << "ERROR: " << __func__ << "(): failed to batch get blocks, ret=" << ret << dendl;
+          return ret;
+        }
+
+        std::vector<rgw::d4n::CacheBlock> to_set_versioned;
+        for (auto& oid : to_get) { 
+          /* The found structure should contain the current block, as well as its unique D4N
+           * version, which will allow us to create another representative head block. */
+          auto it = std::find_if(found.begin(), found.end(), [&oid](const auto& blk) {
+            return blk.cacheObj.objName == oid;
+          });
+
+          if (it == found.end() || it->version.empty()) {
+            continue;
+          } else {
+            // Find raw obj name in listed_heads 
+            auto iter = std::find_if(listed_heads.begin(), listed_heads.end(), [&oid](const auto& pair) {
+              return pair.first == oid;
+            });
+
+            if (!iter->second.empty()) {
+              rgw::d4n::CacheObj object = rgw::d4n::CacheObj{
+                .objName = get_versioned_head_block_name(it->version, iter->second),
+                .bucketName = bucket_id,
+              };
+
+              rgw::d4n::CacheBlock block = rgw::d4n::CacheBlock{
+                .cacheObj = object,
+                .blockID = 0,
+                .size = 0,
+              };
+              // Refresh block metadata with another GET before tombstoning
+              to_set_versioned.push_back(block);
             }
           }
-          blocks.clear();
-	}
-
-        ldpp_dout(dpp, 20) << "D4NFilterBucket::" << __func__ << "(): handling object=" << obj.key << dendl;
-        rgw::d4n::CacheBlock data_block;
-        if (fst >= lst) {
-          break;
         }
-        off_t cur_size = std::min<off_t>(fst + dpp->get_cct()->_conf->rgw_max_chunk_size, lst);
-        off_t cur_len = cur_size - fst;
-        data_block.cacheObj.bucketName = this->get_bucket_id();
-        data_block.cacheObj.objName = c_obj->get_name();
-        data_block.version = (it != dir_blocks.end()) ? it->second.version : oid_version;
-        ldpp_dout(dpp, 20) << "D4NFilterBucket::" << __func__ << "(): data_block=" << data_block.cacheObj.objName << dendl;
-        data_block.size = cur_len;
-        data_block.blockID = fst;
 
-        fst += cur_len;
-        blocks.push_back(data_block);
+        if (to_set_versioned.size()) {
+          int ret = blockDir->get(dpp, y, to_set_versioned, txn);
+          if (ret < 0) {
+            ldpp_dout(dpp, 0) << "ERROR: " << __func__ << "(): failed to batch get blocks, ret=" << ret << dendl;
+            return ret;
+          }
+          // Ensure refreshed block exists and contains updated values
+          for (auto& block : to_set_versioned) {
+            if (block.version.size()) { // version is empty if GET failed for block
+              block.invalid = true;
+              found.push_back(block);
+            }
+          }
+        }
 
-      } while (fst < lst); // end - do
-    }
-
-    /* Use pipelining for batches of ~10k commands since that is the max suggested
-     * in redis docs */
-    if (((PIPELINE_MAX - blocks.size()) <= OBJECT_LIST_VAL) || (blocks.size() > (PIPELINE_MAX - 1000))) { 
-      for (auto& block : blocks) {
-        if ((ret = blockDir->del(dpp, y, &block, std::nullopt)) < 0) {
-          ldpp_dout(dpp, 10)
-            << "D4NFilterBucket::" << __func__
-            << "(): Failed to delete cached object in block directory, ret="
-            << ret << dendl;
+        // B2. Tombstone or delete, based on each HEAD's own dirty flag
+        for (auto& block : found) {
+          if (block.invalid) { 
+            continue; // already tombstoned
+          }                                            
+          if (block.cacheObj.dirty) {
+            block.invalid = true;
+            to_set.push_back(block); // block as read, only the flag changed
+          } else {
+            to_del.push_back(block);
+          }
+        }
+        ret = blockDir->set(dpp, y, to_set, txn);  
+        if (ret < 0) {
+          ldpp_dout(dpp, 0) << "ERROR: " << __func__ << "(): failed to set block, ret=" << ret << dendl;
           return ret;
         }
-      }
-      blocks.clear();
-    }
-    if ((PIPELINE_MAX - objects.size()) <= OBJECT_LIST_VAL) {
-      for (auto& object : objects) {
-        if ((ret = objDir->del(dpp, y, &object, std::nullopt)) < 0) {
-          ldpp_dout(dpp, 10) << "D4NFilterBucket::" << __func__ << "(): Failed to delete bucket in bucket directory, ret=" << ret << dendl;
+        ret = blockDir->del(dpp, y, to_del, txn);
+        if (ret < 0) {
+          ldpp_dout(dpp, 0) << "ERROR: " << __func__ << "(): failed to delete block, ret=" << ret << dendl;
           return ret;
         }
-      }
-      objects.clear();
+
+        // B3. Object directory: every version entry on this page
+        std::vector<std::tuple<std::string, std::string, std::string>> versions_to_del;
+        for (const auto& obj: results.objs) {
+          std::unique_ptr<rgw::sal::Object> c_obj = this->get_object(obj.key);
+          if (c_obj->have_instance()) {
+            versions_to_del.emplace_back(bucket_id, c_obj->get_name(), c_obj->get_instance());
+          } else {
+            versions_to_del.emplace_back(bucket_id, c_obj->get_name(), "null");
+          } 
+        }
+        ret = objDir->remove_versions(dpp, y, versions_to_del, txn); // ignore ENOENT (clean version, or already removed)
+        if (ret < 0 && ret != -ENOENT) {
+          ldpp_dout(dpp, 0) << "ERROR: " << __func__ << "(): failed to remove versions, ret=" << ret << dendl;
+          return ret;
+        }
+
+        // B4. Bucket directory: only objects whose versions are exhausted
+        ret = bucketDir->remove_objects(dpp, y, exhausted, txn); // ignore ENOENT
+        if (ret < 0 && ret != -ENOENT) {
+          ldpp_dout(dpp, 0) << "ERROR: " << __func__ << "(): failed to remove object, ret=" << ret << dendl;
+          return ret;
+        }
+        return 0;
+    }); // commit; retry the page on conflict
+
+    if (0 > ret) {
+      return ret;
     }
+
+    // C. Carry over to the next page
+    if (names.size() > 0) {
+      pending = results.is_truncated ? names.back() : "";
+    } else if (!results.is_truncated) {  
+      pending = "";
+    }
+
+    // An empty page that is still truncated leaves pending as it was
+    params.marker = results.next_marker;
   } while (results.is_truncated);
 
-  // One more delete to clean up remaining blocks if present
-  if (blocks.size()) {
-    for (auto& block : blocks) {
-      if ((ret = blockDir->del(dpp, y, &block, std::nullopt)) < 0) {
-        ldpp_dout(dpp, 10)
-          << "D4NFilterBucket::" << __func__
-          << "(): Failed to delete cached object in block directory, ret="
-          << ret << dendl;
-        return ret;
-      }
-    }
-  }
-  if (objects.size()) {
-    for (auto& object : objects) {
-      if ((ret = objDir->del(dpp, y, &object, std::nullopt)) < 0) {
-        ldpp_dout(dpp, 10) << "D4NFilterBucket::" << __func__ << "(): Failed to delete bucket in bucket directory, ret=" << ret << dendl;
-        return ret;
-      }
-    }
-  }
-  if ((ret = this->filter->get_bucket_dir()->del(dpp, y, this->get_bucket_id(), std::nullopt)) < 0 && (ret != -ENOENT)) {
-    ldpp_dout(dpp, 10) << "D4NFilterBucket::" << __func__ << "(): Failed to delete bucket in bucket directory, ret=" << ret << dendl;
+  return 0;
+}
+
+int D4NFilterBucket::remove(const DoutPrefixProvider* dpp,
+                            bool delete_children,
+                            optional_yield y)
+{
+  /* 1. Begin processing of current cache state */
+  int ret = process_remove_objects(dpp, delete_children, y);
+  if (ret < 0) {
+    ldpp_dout(dpp, 1) << "D4NFilterBucket::" << __func__
+                       << "(): First pass failed with ret=" << ret << dendl;
     return ret;
   }
 
   ldpp_dout(dpp, 20) << "D4NFilterBucket::" << __func__ << "(): calling next->remove" << dendl;
-  return next->remove(dpp, delete_children, y);
+  if (ret = next->remove(dpp, delete_children, y); ret < 0 && ret != -ENOENT) {
+    ldpp_dout(dpp, 10) << "D4NFilterBucket::" << __func__ << "(): ERROR: next->remove failed, ret = " << ret << dendl;
+    return ret;
+  }
+
+  /* 2. Repeat logic to handle parallel cache writes that were issued before the bucket removal request was
+   *    propagated to the backend. */
+
+  ldpp_dout(dpp, 10) << "D4NFilterBucket::" << __func__
+                     << "(): Starting second pass (cache_request=true) to clean up concurrent writes" << dendl;
+
+  set_cache_request();
+  ret = process_remove_objects(dpp, delete_children, y);
+  if (ret < 0) {
+    ldpp_dout(dpp, 1) << "D4NFilterBucket::" << __func__
+                       << "(): Second pass failed with ret=" << ret << dendl;
+    return ret;
+  }
+
+  return 0;
 }
 
 int D4NFilterBucket::check_empty(const DoutPrefixProvider* dpp, optional_yield y)
@@ -1534,6 +1620,27 @@ int D4NFilterObject::set_obj_attrs(const DoutPrefixProvider* dpp, Attrs* setattr
       [this, dpp, setattrs, delattrs, y, flags]() {
         return next->set_obj_attrs(dpp, setattrs, delattrs, y, flags);
       });
+}
+
+void D4NFilterObject::release_read_lease()
+{
+  // Release when GET completes; failed release retains the existing TTL-based cleanup.
+  auto* lease = driver->get_lease();
+
+  // A GET lease is held locally; release its token:
+  if (const auto& held = read_lease; lease && held) {
+    const DoutPrefix prefix(driver->ctx(), ceph_subsys_rgw, "D4N GET: ");
+    std::ignore = lease->release(&prefix, held->resource, held->holder, held->token);
+    read_lease.reset();
+  }
+}
+
+D4NFilterObject::~D4NFilterObject()
+{
+  /* ~D4NFilterReadOp() releases its lease once the GET op completes but
+   * other workflows can also access load_cached_head(), which acquires 
+   * the read lease without any read op. */
+  release_read_lease();
 }
 
 int D4NFilterObject::load_cached_head(const DoutPrefixProvider *dpp, rgw::d4n::CacheBlock&& head)
@@ -2973,15 +3080,10 @@ std::unique_ptr<Object::DeleteOp> D4NFilterObject::get_delete_op()
 
 D4NFilterObject::D4NFilterReadOp::~D4NFilterReadOp()
 {
-  // Release when GET completes; failed release retains the existing TTL-based cleanup.
-  auto* lease = source->driver->get_lease();
-
-  // A GET lease is held locally; release its token:
-  if (const auto& held = source->read_lease; lease && held) {
-    const DoutPrefix prefix(source->driver->ctx(), ceph_subsys_rgw, "D4N GET: ");
-    std::ignore = lease->release(&prefix, held->resource, held->holder, held->token);
-    source->read_lease.reset();
-  }
+  /* Release as soon as the GET completes, rather than leaving it to ~D4NFilterObject(). The
+   * source object can outlive this read op, and holding the lease longer than the read needs it
+   * defers LFUDAPolicy::do_delete() for the object. */
+  source->release_read_lease();
 }
 
 int D4NFilterObject::D4NFilterReadOp::prepare(optional_yield y, const DoutPrefixProvider* dpp)
@@ -3457,7 +3559,6 @@ int D4NFilterObject::D4NFilterReadOp::iterate(const DoutPrefixProvider* dpp, int
       ldpp_dout(dpp, 20) << "D4NFilterObject::iterate:: " << __func__ <<  " " << __LINE__ << "(): READ FROM CACHE: oid=" << oid_in_cache << " length to read is: " << len_to_read << " part num: " << start_part_num << 
       " read_ofs: " << read_ofs << " part len: " << part_len << dendl;
 
-      int ret;
       auto policy = source->driver->get_policy_driver()->get_cache_policy();
       auto cache_driver = source->driver->get_cache_driver();
       auto block_dir = source->driver->get_block_dir();
@@ -3475,7 +3576,6 @@ int D4NFilterObject::D4NFilterReadOp::iterate(const DoutPrefixProvider* dpp, int
           return r;
         }
       } else { // else - if update_refcount_if_key_exists
-        int r = -1;
         size_t hostsListSize = 0;
         bool has_remote_copy = false;
 
@@ -4121,7 +4221,7 @@ int D4NFilterObject::D4NFilterDeleteOp::update_directory_entries(const DoutPrefi
           return blockDir->del(dpp, y, blk, txn);
         }
       };
-
+      
       rgw::d4n::CacheBlock latest_block = block;
       latest_block.cacheObj.objName = objName;
       ret = blockDir->get(dpp, y, &latest_block, txn);

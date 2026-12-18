@@ -846,6 +846,47 @@ TransactionResult RedisBackend::execute(const DoutPrefixProvider *dpp, optional_
   return TransactionResult(errno_result {std::unexpected(-EAGAIN)}, true);
 }
 
+TransactionResult RedisBackend::execute_with_transaction(const DoutPrefixProvider *dpp, optional_yield y,
+    const boost::compat::function_ref<int(Transaction&)> fn, std::optional<Transaction> txn,
+    const bool auto_commit, const unsigned max_attempts)
+{
+  // Case 1: Pre-existing transaction provided; use it without committing
+  if (txn.has_value()) {
+    const auto *view = std::get_if<redis_txn_ref>(&*txn);
+    if (!view) {
+      return TransactionResult(errno_result {std::unexpected(-EINVAL)}, false);
+    }
+
+    // Execute function with borrowed transaction (adds to pipeline)
+    Transaction txn_ref = *txn;
+    if (const auto ret = fn(txn_ref); 0 > ret) {
+      return TransactionResult(errno_result {std::unexpected(ret)}, false);
+    }
+
+    // If auto_commit requested with pre-existing transaction, execute the pipeline now
+    if (auto_commit) {
+      RedisTransaction& redis_txn = view->get();
+      const int completion = redis_txn.execute_request(dpp, y);
+      if (0 != completion) {
+        return TransactionResult(errno_result {std::unexpected(completion)}, false);
+      }
+    }
+
+    // Success: either committed or caller will commit later
+    return TransactionResult(errno_result {std::expected<void, int>{}}, false);
+  }
+
+  // Case 2: No transaction provided and auto_commit = true; use standard execute (creates and commits)
+  if (auto_commit) {
+    return execute(dpp, y, fn, max_attempts);
+  }
+
+  // Case 3: No transaction and auto_commit = false
+  /* This case is not supported because the transaction would go out of scope
+     before the caller can commit it. */
+  return TransactionResult(errno_result {std::unexpected(-EINVAL)}, false);
+}
+
 int RedisTransaction::execute_request(const DoutPrefixProvider* dpp, optional_yield y)
 {
   if (0 == req_.get_commands()) {
@@ -1309,7 +1350,31 @@ int RedisBucketDirectory::exist_key(const DoutPrefixProvider* dpp, optional_yiel
 //FIXME: this is a dummy function and should be updated.
 int RedisBucketDirectory::del(const DoutPrefixProvider* dpp, optional_yield y, const std::string& bucket_id, std::optional<Transaction> txn)
 {
-  return 0;
+  ldpp_dout(dpp, 10) << "RedisBucketDirectory::" << __func__ << "(): index is: " << bucket_id << dendl;
+
+  try {
+    boost::system::error_code ec;
+    response<int> resp;
+    request req;
+    req.push("ZREMRANGEBYSCORE", bucket_id, "-inf", "+inf");
+
+    redis_exec_connection_pool(dpp, redis_pool, REDISconn, ec, req, resp, y);
+
+    if (!std::get<0>(resp).value()) {
+      ldpp_dout(dpp, 10) << "RedisBucketDirectory::" << __func__ << "(): No values deleted." << dendl;
+      return -ENOENT;
+    }
+
+    if (ec) {
+      ldpp_dout(dpp, 0) << "RedisBucketDirectory::" << __func__ << "() ERROR: " << ec.what() << dendl;
+      return -ec.value();
+    }
+  } catch (std::exception &e) {
+    ldpp_dout(dpp, 0) << "RedisBucketDirectory::" << __func__ << "() ERROR: " << e.what() << dendl;
+    return -EINVAL;
+  }
+
+  return 0; 
 }
 
 int RedisBucketDirectory::add_object(const DoutPrefixProvider* dpp, optional_yield y, const std::string& bucket_id, const std::string& object_name, std::optional<CacheObject> params, std::optional<Transaction> txn)
@@ -1320,6 +1385,19 @@ int RedisBucketDirectory::add_object(const DoutPrefixProvider* dpp, optional_yie
 int RedisBucketDirectory::remove_object(const DoutPrefixProvider* dpp, optional_yield y, const std::string& bucket_id, const std::string& object_name, std::optional<Transaction> txn)
 {
   return zrem(dpp, y, bucket_id, object_name, txn);
+}
+
+int RedisBucketDirectory::remove_objects(const DoutPrefixProvider* dpp, optional_yield y, const std::vector<std::pair<std::string, std::string>>& objects, std::optional<Transaction> txn)
+{
+  for (const auto& pair : objects) {
+    const auto& bucket_id = std::get<0>(pair);
+    const auto& object_name = std::get<1>(pair);
+    int ret = zrem(dpp, y, bucket_id, object_name, txn);
+    if (ret < 0) {
+      return ret;
+    }
+  }
+  return 0;
 }
 
 int RedisBucketDirectory::list_objects(const DoutPrefixProvider* dpp, optional_yield y, const std::string& bucket_id, const std::string& start_token, const std::string& prefix, const std::string& marker, const std::string_view end_marker, const uint64_t count, const bool marker_inclusive, std::vector<CacheObject>& objs_info, std::string& continuation_token, std::optional<Transaction> txn)
@@ -1675,6 +1753,20 @@ int RedisObjectDirectory::remove_version(const DoutPrefixProvider* dpp, optional
   return zrem(dpp, y, bucket_id, obj_name, version, txn);
 }
 
+int RedisObjectDirectory::remove_versions(const DoutPrefixProvider* dpp, optional_yield y, const std::vector<std::tuple<std::string, std::string, std::string>>& to_remove, std::optional<Transaction> txn)
+{
+  for (const auto& tuple : to_remove) {
+    const auto& bucket_id = std::get<0>(tuple);
+    const auto& obj_name = std::get<1>(tuple);
+    const auto& version = std::get<2>(tuple);
+    int ret = zrem(dpp, y, bucket_id, obj_name, version, txn);
+    if (ret < 0) {
+      return ret;
+    }
+  }
+  return 0;
+}
+
 int RedisObjectDirectory::remove_version_by_creation_time(const DoutPrefixProvider* dpp, optional_yield y, const std::string& bucket_id, const std::string& obj_name, ceph::real_time creation_time, std::optional<Transaction> txn)
 {
   const auto score = version_score(creation_time);
@@ -1743,7 +1835,7 @@ int RedisBlockDirectory::exist_key(const DoutPrefixProvider* dpp, optional_yield
 
   response<int> resp;
   try {
-    std::string key = build_index(block);
+    std::string key = build_index(*block);
     boost::system::error_code ec;
     req.push("EXISTS", key);
 
@@ -1769,7 +1861,7 @@ int RedisBlockDirectory::set(const DoutPrefixProvider* dpp, optional_yield y, Ca
                       << "() ERROR: null block pointer" << dendl;
     return -EINVAL;
   }
-  std::string key = build_index(block);
+  std::string key = build_index(*block);
   ldpp_dout(dpp, 10) << "RedisBlockDirectory::" << __func__ << "(): index is: " << key << dendl;
 
   const auto redisValues = encode_fields(*block);
@@ -1815,7 +1907,7 @@ int RedisBlockDirectory::set(const DoutPrefixProvider* dpp, optional_yield y,
 
   try {
     for (auto& block : blocks) {
-      std::string key = build_index(&block);
+      std::string key = build_index(block);
       ldpp_dout(dpp, 10)
         << "RedisBlockDirectory::" << __func__
         << "(): index is: " << key << dendl;
@@ -1906,7 +1998,7 @@ RedisBlockDirectory::find(const DoutPrefixProvider *dpp, optional_yield y, const
                           std::optional<Transaction> txn)
 try
  {
-  const auto key = build_index(&block);
+  const auto key = build_index(block);
   ldpp_dout(dpp, 10) << "RedisBlockDirectory::" << __func__ << "(): index is: " << key << dendl;
 
   boost::system::error_code ec;
@@ -1988,7 +2080,7 @@ int RedisBlockDirectory::get(const DoutPrefixProvider* dpp, optional_yield y, st
   boost::redis::generic_response resp;
   request req;
   for (auto& block : blocks) {
-    std::string key = build_index(&block);
+    std::string key = build_index(block);
     std::vector<std::string> fields;
     ldpp_dout(dpp, 10) << "RedisBlockDirectory::" << __func__ << "(): index is: " << key << dendl;
 
@@ -2039,7 +2131,7 @@ int RedisBlockDirectory::get(const DoutPrefixProvider* dpp, optional_yield y, st
   for (auto& element : resp.value()) {
     ldpp_dout(dpp, 10) << "RedisBlockDirectory::" << __func__ << "(): i is: " << i << dendl;
     CacheBlock* block = &blocks[i];
-    std::string key = build_index(block);
+    std::string key = build_index(*block);
     ldpp_dout(dpp, 10) << "RedisBlockDirectory::" << __func__ << "(): index is: " << key << dendl;
     if (element.data_type == boost::redis::resp3::type::array || element.data_type == boost::redis::resp3::type::map) {
       num_elements = element.aggregate_size;
@@ -2139,7 +2231,7 @@ int RedisBlockDirectory::copy(const DoutPrefixProvider* dpp, optional_yield y,
     return ret;
   }
 
-  std::string key = build_index(block);
+  std::string key = build_index(*block);
   auto copyBlock = CacheBlock{
     .cacheObj = {
       .objName = copyName,
@@ -2147,7 +2239,7 @@ int RedisBlockDirectory::copy(const DoutPrefixProvider* dpp, optional_yield y,
     },
     .blockID = 0
   };
-  std::string copyKey = build_index(&copyBlock);
+  std::string copyKey = build_index(copyBlock);
 
   try {
     target->push("COPY", key, copyKey);
@@ -2194,7 +2286,7 @@ int RedisBlockDirectory::del(const DoutPrefixProvider* dpp, optional_yield y,
     return ret;
   }
 
-  std::string key = build_index(block);
+  std::string key = build_index(*block);
   ldpp_dout(dpp, 10)
     << "RedisBlockDirectory::" << __func__
     << "(): index is: " << key << dendl;
@@ -2231,6 +2323,53 @@ int RedisBlockDirectory::del(const DoutPrefixProvider* dpp, optional_yield y,
     return -EINVAL;
   }
 
+  return 0;
+}
+
+int RedisBlockDirectory::del(const DoutPrefixProvider* dpp, optional_yield y, 
+			     std::vector<CacheBlock>& blocks, 
+			     std::optional<Transaction> txn)
+{
+  if (blocks.empty())
+    return 0;
+
+  boost::redis::generic_response resp;
+  request req;
+  RedisTransaction* rtxn = nullptr;
+  request* target = nullptr;
+  if (const int ret = prepare_request(dpp, txn, req, target); ret < 0) {
+    return ret;
+  }
+
+  try {
+    for (auto& block : blocks) {
+      std::string key = build_index(block);
+      ldpp_dout(dpp, 10)
+       << "RedisBlockDirectory::" << __func__
+       << "(): index is: " << key << dendl;
+
+       target->push("DEL", key);
+    } //end - for
+
+    if (rtxn) {
+      return 0;  // batched — caller commits later
+    }
+
+    boost::system::error_code ec;
+    response<int> resp;
+
+    redis_exec_connection_pool(dpp, redis_pool, REDISconn, ec, *target, resp, y);
+
+    if (ec) {
+      ldpp_dout(dpp, 0)
+       << "RedisBlockDirectory::" << __func__
+       << "() ERROR: " << ec.what() << dendl;
+      return -ec.value();
+    }
+  } catch (std::exception &e) {
+    ldpp_dout(dpp, 0) << "RedisBlockDirectory::" << __func__ << "() ERROR: " << e.what() << dendl;
+    return -EINVAL;
+  }
   return 0;
 }
 
@@ -2310,7 +2449,7 @@ int RedisBlockDirectory::del(const DoutPrefixProvider* dpp, CacheBlock* block, o
 int RedisBlockDirectory::update_field(const DoutPrefixProvider* dpp, optional_yield y, CacheBlock* block, const std::string& field, std::string& value, std::optional<Transaction> txn)
 {
   int ret = -1;
-  std::string key = build_index(block);
+  std::string key = build_index(*block);
 
   if (0 < (ret = exist_key(dpp, y, block, txn))) {
     try {
@@ -2374,7 +2513,7 @@ int RedisBlockDirectory::update_field(const DoutPrefixProvider* dpp, optional_yi
 
 int RedisBlockDirectory::remove_host(const DoutPrefixProvider* dpp, optional_yield y, CacheBlock* block, const std::string& value, std::optional<Transaction> txn)
 {
-  std::string key = build_index(block);
+  std::string key = build_index(*block);
   std::string tmpVal = value;
 
   try {
